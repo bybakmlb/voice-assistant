@@ -645,7 +645,7 @@ class Commands:
         m = re.match(rf"^({OPEN_VERBS})( мне)? (программу |приложение |сайт |игру |папку )?(.+)$", t)
         if m:
             return self._open_named(m.group(4).strip())
-        m = re.match(r"^(закрой|закрыть|выключи|заверши|выруби)( программу| приложение| игру)? (.+)$", t)
+        m = re.match(r"^(закрой|закрыть|выключи|заверши|выруби|отключи)( программу| приложение| игру)? (.+)$", t)
         if m:
             return self._close_named(m.group(3).strip())
         # «ютуб в эдже» без «открой»
@@ -656,10 +656,12 @@ class Commands:
 
     def _handle_trigger(self, t: str) -> str | None:
         m = re.match(rf"^({OPEN_VERBS})( мне)? (программу |приложение |сайт |игру |папку )?(.+)$", t)
-        close = re.match(r"^(закрой|закрыть|заверши)( программу| приложение| игру)? (.+)$", t)
+        close = re.match(r"^(закрой|закрыть|заверши|выключи|выруби|отключи)( программу| приложение| игру)? (.+)$", t)
         if not m and not close:
             return None
         name = (m.group(4) if m else close.group(3)).strip()
+        if close and re.match(r"^(компьютер|комп|пк|ноутбук|ноут|систему|виндовс|звук|свет|музыку|ии)\b", name):
+            return None   # выключение ПК и прочее по триггеру не делаем — только с фразой вызова
         canon = canon_name(name)
         known = (canon or name in APPS or self._find_game(name) or self._find_known(name)
                  or self.finder.learned_path(name))
@@ -893,7 +895,7 @@ class Commands:
 
     # ---------------- громкость ----------------
     def _volume(self, t: str) -> str | None:
-        if re.fullmatch(r"(выключи звук|без звука|убери звук|мут|замьють?|включи звук|верни звук)", t):
+        if re.fullmatch(r"(выключи звук|отключи звук|выруби звук|без звука|убери звук|мут|замьють?|включи звук|верни звук)", t):
             press("mute")
             return ""
         m = re.fullmatch(r"(?:поставь |сделай |установи )?громкость (?:на )?(.+?)(?: процентов| процента| процент|%)?", t)
