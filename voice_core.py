@@ -669,6 +669,8 @@ class OpenCodeClient:
             answer, error, _meta = self._ask_session(text, agent, "", timeout)
             return answer, error
         limited = 0
+        down = 0
+        retries: list[float] = []
         last_error = None
         for m in order:
             if self.picker.blocked(m):
@@ -683,7 +685,14 @@ class OpenCodeClient:
                 self.picker.block(m, meta.get("retry_ms"))
                 limited += 1
                 last_error = error
+                if isinstance(meta.get("retry_ms"), (int, float)) and meta["retry_ms"] > 0:
+                    retries.append(meta["retry_ms"])
                 if limited >= MAX_LIMIT_SWITCHES:
+                    # три модели подряд в лимите — лимит общий на аккаунт: остальные бесплатные не дёргаем
+                    if retries:
+                        for x in order:
+                            if is_free_model(x) and not self.picker.blocked(x):
+                                self.picker.block(x, min(retries))
                     break
                 nxt = next((x for x in order if not self.picker.blocked(x)), None)
                 if nxt:
@@ -693,14 +702,23 @@ class OpenCodeClient:
                 self.picker.block(m, 24 * 3600 * 1000)
                 last_error = error
                 continue
+            if kind == "down":   # модель лежит — не мучить её 30 минут, взять следующую
+                self.picker.block(m, 30 * 60 * 1000)
+                last_error = error
+                down += 1
+                if down >= MAX_LIMIT_SWITCHES:
+                    break
+                continue
             if not error:
                 self.picker.ok(m)
             return answer, error
-        wait = self.picker.soonest(order)
+        wait = min(retries) / 1000 if retries else self.picker.soonest(order)
         if wait is not None:
             mins = max(1, round(wait / 60))
-            return None, (f"Бесплатный лимит кончился на всех моделях, которые я попробовал. "
-                          f"Ближайшая освободится примерно через {mins} мин.")
+            until = time.strftime("%H:%M", time.localtime(time.time() + wait))
+            hint = "" if allow_paid else " Можно включить свои платные модели: Настройки → «ИИ и команды»."
+            return None, (f"ИИ сейчас недоступен: бесплатный лимит OpenCode кончился. Освободится примерно "
+                          f"через {mins} мин, около {until}. Команды компьютера работают.{hint}")
         return None, last_error or "Нет доступных моделей."
 
     def list_models_cached(self) -> list[str]:
@@ -907,6 +925,10 @@ def format_opencode_error(err: dict) -> tuple[str, dict]:
         return "OpenCode не авторизован. Нажмите «Войти в OpenCode» в настройках.", {"kind": "auth"}
     if re.search(r"model.*(not found|unknown|not available|does not exist)|unknown model", low) or "ModelNotFound" in kind:
         return f"Модель недоступна: {message}", {"kind": "model"}
+    # временно лежит у провайдера: «Model is unavailable», «Upstream request failed», 5xx, перегрузка
+    if re.search(r"unavailable|upstream|overloaded|temporarily|bad gateway|timed? ?out|try again", low) \
+            or status in (500, 502, 503, 504, 529):
+        return f"Модель временно не работает: {message}", {"kind": "down"}
     return f"Ошибка модели: {message}", {"kind": "other"}
 
 
@@ -1212,6 +1234,7 @@ class Assistant:
         self._handle_text(text, typed=False)
 
     def _handle_text(self, text: str, typed: bool) -> None:
+        log.info("%s: %s", "написано" if typed else "распознано", text)
         self.emit(Event("user", text, {"typed": typed}))
         s = self.settings
         if s.pc_commands and self.commands is not None:
@@ -1222,6 +1245,7 @@ class Assistant:
                 log.exception("команда")
                 result = f"Не получилось выполнить команду: {exc}"
             if result is not None:
+                log.info("команда → %s", result or "(молча)")
                 if result:
                     self.emit(Event("ai", result, {"local": True}))
                     self.last_answer = result
