@@ -1,0 +1,13 @@
+# создаются программой при работе
+settings.json
+session.txt
+model_limits.json
+commands.json
+app.log*
+models/
+.venv/
+__pycache__/
+*.pyc
+# сборка установщика (выкладывается в Releases)
+*.exe
+build/
