@@ -24,14 +24,9 @@ import voice_core as core
 log = logging.getLogger("voice.app")
 
 # ---- глобальная горячая клавиша (WinAPI RegisterHotKey) ----
-HOTKEYS: dict[str, tuple[int, int]] = {  # имя → (модификаторы, виртуальный код)
-    **{f"F{i}": (0, 0x6F + i) for i in range(1, 13)},
-    "Pause": (0, 0x13), "Scroll Lock": (0, 0x91), "Insert": (0, 0x2D),
-    "Home": (0, 0x24), "End": (0, 0x23),
-    "Ctrl+Пробел": (0x0002, 0x20), "Ctrl+Alt+Пробел": (0x0002 | 0x0001, 0x20),
-    "Alt+Q": (0x0001, 0x51), "Ctrl+Shift+A": (0x0002 | 0x0004, 0x41),
-}
-HOTKEY_OFF = "Выключена"
+import hotkey_watch  # noqa: E402
+from hotkey_watch import HOTKEY_OFF, HOTKEYS  # noqa: E402,F401
+
 AUTO_LABEL = "Авто — выбирать самому (рекомендуется)"
 
 
@@ -60,7 +55,12 @@ class HotkeyListener:
             user32 = ctypes.windll.user32
             kernel32 = ctypes.windll.kernel32
             self._tid = kernel32.GetCurrentThreadId()
-            result["ok"] = bool(user32.RegisterHotKey(None, 1, mods | self.MOD_NOREPEAT, vk))
+            # клавишу может ещё держать фоновый сторож — он отпустит её за полсекунды
+            for _ in range(12):
+                result["ok"] = bool(user32.RegisterHotKey(None, 1, mods | self.MOD_NOREPEAT, vk))
+                if result["ok"]:
+                    break
+                time.sleep(0.3)
             ready.set()
             if not result["ok"]:
                 return
@@ -72,7 +72,7 @@ class HotkeyListener:
 
         self._thread = threading.Thread(target=loop, name="hotkey", daemon=True)
         self._thread.start()
-        ready.wait(2)
+        ready.wait(5)
         on_result(result["ok"])
 
     def stop(self) -> None:
@@ -209,6 +209,7 @@ class App:
         self.root.after(50, self._poll)
         self.hotkey = HotkeyListener(lambda: self.root.after(0, self.hotkey_pressed))
         self.apply_hotkey()
+        self.root.after(3000, self.sync_watcher)
         self.add_info("Привет! Скажите «Привет, ассистент» или нажмите «Говорить». "
                       "Скажите «что ты умеешь», чтобы узнать команды.")
 
@@ -377,6 +378,16 @@ class App:
         keytxt = f"{key} (в любом окне) или Пробел" if key in HOTKEYS else "Пробел"
         self.hint.configure(text=f"{keytxt} — говорить · Esc — стоп · Ctrl+N — новый диалог · Ctrl+M — режим")
 
+    def sync_watcher(self) -> None:
+        """Фоновый сторож клавиши: держит её, пока окно закрыто; автозагрузка с Windows."""
+        on = bool(self.settings.hotkey_launch and self.settings.hotkey in HOTKEYS)
+        try:
+            hotkey_watch.set_autostart(on)
+            if on:
+                hotkey_watch.start_watcher()
+        except Exception:  # noqa: BLE001
+            log.exception("сторож клавиши")
+
     def hotkey_pressed(self) -> None:
         """Одна клавиша: ждём → слушать; слушаем → закончить фразу; говорим → перебить и слушать."""
         if not self.ready:
@@ -453,6 +464,9 @@ class App:
             self.add_error(ev.text)
         elif ev.kind == "ready":
             self.ready = bool(ev.extra.get("ok"))
+            if self.ready and "--listen" in sys.argv:   # запущен клавишей, пока был закрыт
+                sys.argv.remove("--listen")
+                self.root.after(200, self.assistant.listen_now)
             if not self.ready:
                 self.status.configure(text="Не удалось запуститься — проверьте настройки")
                 self.dot.itemconfigure(self._dot, fill=RED)
@@ -565,8 +579,13 @@ class SettingsDialog:
         self.hotkey = tk.StringVar(value=s.hotkey if s.hotkey in HOTKEYS else HOTKEY_OFF)
         ttk.Combobox(f, textvariable=self.hotkey, state="readonly", values=[HOTKEY_OFF] + list(HOTKEYS)).grid(
             row=13, column=0, sticky="we", pady=(4, 0))
-        ttk.Label(f, text="Нажали — слушает; ещё раз — закончить фразу; во время ответа — перебить.",
-                  style="Muted.TLabel").grid(row=14, column=0, sticky="w")
+        hk = ttk.Frame(f)
+        hk.grid(row=14, column=0, sticky="we")
+        ttk.Label(hk, text="Нажали — слушает; ещё раз — закончить фразу; во время ответа — перебить.",
+                  style="Muted.TLabel").pack(anchor="w")
+        self.hk_launch = tk.BooleanVar(value=s.hotkey_launch)
+        ttk.Checkbutton(hk, text="Клавиша запускает ассистента, даже когда он закрыт (и после перезагрузки ПК)",
+                        variable=self.hk_launch).pack(anchor="w", pady=(4, 0))
         self.silence = tk.DoubleVar(value=s.silence_sec)
         self.sens = tk.DoubleVar(value=s.sensitivity)
         self._scale(f, "Пауза, после которой фраза считается законченной", self.silence, 0.8, 4.0, 8,
@@ -830,9 +849,11 @@ class SettingsDialog:
         new_hotkey = "" if self.hotkey.get() == HOTKEY_OFF else self.hotkey.get()
         hotkey_changed = new_hotkey != s.hotkey
         s.hotkey = new_hotkey
+        s.hotkey_launch = self.hk_launch.get()
         s.save()
         if hotkey_changed:
             self.app.apply_hotkey()
+        self.app.sync_watcher()
         if self.app.assistant.commands is not None:
             self.app.assistant.commands.reload()
         new = (s.input_device, s.whisper_model, s.wake_enabled, s.wake_phrases, s.sensitivity)

@@ -91,6 +91,7 @@ class Settings:
     ai_enabled: bool = True       # False — режим «Только команды»
     ai_timeout: int = 300
     hotkey: str = "F9"            # глобальная клавиша вызова ("" — выключена)
+    hotkey_launch: bool = True    # клавиша запускает ассистента, даже когда он закрыт
     window_geometry: str = ""
 
     @classmethod
