@@ -147,7 +147,7 @@ try {
     Write-Host "  Папка установки: $InstallDir"
     Write-Host '  Нужен интернет. Обычно установка занимает 3–10 минут.'
 
-    foreach ($need in @('voice_app.py', 'voice_core.py', 'pc_commands.py', 'voice_chat.py', 'requirements.txt', 'run_voice_chat.bat', 'voice.md', 'install.ps1')) {
+    foreach ($need in @('voice_app.py', 'voice_core.py', 'pc_commands.py', 'app_finder.py', 'voice_chat.py', 'requirements.txt', 'run_voice_chat.bat', 'voice.md', 'install.ps1')) {
         $p = Join-Path $PayloadDir $need
         if (-not (Test-Path -LiteralPath $p)) { throw "Повреждён установщик: не найден файл $need" }
     }
@@ -187,7 +187,7 @@ try {
     # ------------------------------------------------------------------
     Write-Step 'Копирование программы'
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    foreach ($name in @('voice_app.py', 'voice_core.py', 'pc_commands.py', 'voice_chat.py', 'requirements.txt', 'run_voice_chat.bat', 'run_app.bat', 'README.md')) {
+    foreach ($name in @('voice_app.py', 'voice_core.py', 'pc_commands.py', 'app_finder.py', 'voice_chat.py', 'requirements.txt', 'run_voice_chat.bat', 'run_app.bat', 'README.md')) {
         $src = Join-Path $PayloadDir $name
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $InstallDir $name) -Force

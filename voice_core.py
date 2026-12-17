@@ -88,6 +88,7 @@ class Settings:
     silence_sec: float = 1.6
     sensitivity: float = 3.0      # во сколько раз голос громче фона
     pc_commands: bool = True
+    ai_enabled: bool = True       # False — режим «Только команды»
     ai_timeout: int = 300
     hotkey: str = "F9"            # глобальная клавиша вызова ("" — выключена)
     window_geometry: str = ""
@@ -96,7 +97,7 @@ class Settings:
     def load(cls) -> "Settings":
         s = cls()
         try:
-            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8-sig"))
             for k, v in data.items():
                 if hasattr(s, k) and isinstance(v, type(getattr(s, k))):
                     setattr(s, k, v)
@@ -941,6 +942,7 @@ class Assistant:
         self._finish = threading.Event()
         self.state = "loading"
         self.noise = 0.005
+        self.last_answer = ""
 
     # ---- управление из интерфейса ----
     def start(self) -> None:
@@ -966,6 +968,18 @@ class Assistant:
     def apply_settings(self) -> None:
         """Перечитать настройки (устройства, модели)."""
         self._todo.put(("reload", ""))
+
+    def set_ai_enabled(self, on: bool) -> None:
+        """Режим: True — «Команды и ИИ», False — «Только команды»."""
+        self.settings.ai_enabled = bool(on)
+        self.settings.save()
+        self.emit(Event("mode", "", {"ai": bool(on)}))
+
+    def notify(self, text: str) -> None:
+        """Напоминание/таймер: показать в чате и сказать вслух (из любого потока)."""
+        self.emit(Event("ai", text, {"local": True, "alert": True}))
+        self.last_answer = text
+        self._todo.put(("say", text))
 
     def finish_recording(self) -> None:
         """Закончить фразу сейчас, не дожидаясь паузы."""
@@ -1046,6 +1060,8 @@ class Assistant:
             from pc_commands import Commands  # noqa: PLC0415
 
             self.commands = Commands()
+            self.commands.status = self._status
+            self.commands.finder.ensure_index()   # индекс программ на дисках — в фоне
         if not self.ai.bin:
             self.emit(Event("error", "Не найден OpenCode — вопросы ИИ работать не будут (команды ПК работают)."))
         return True
@@ -1097,6 +1113,7 @@ class Assistant:
                 self._after_turn()
                 continue
             if cmd == "say":
+                self._beep(988)
                 self._speak(arg)
                 self._after_turn()
                 continue
@@ -1197,6 +1214,7 @@ class Assistant:
         self.emit(Event("user", text, {"typed": typed}))
         s = self.settings
         if s.pc_commands and self.commands is not None:
+            self._set_state("think", "Выполняю…")
             try:
                 result = self.commands.handle(text, self)
             except Exception as exc:  # noqa: BLE001
@@ -1205,8 +1223,19 @@ class Assistant:
             if result is not None:
                 if result:
                     self.emit(Event("ai", result, {"local": True}))
+                    self.last_answer = result
                     self._speak(result)
+                # команда переспросила («какую открыть?») — сразу слушаем ответ
+                if self.commands.pending and not typed and not self._cancel.is_set():
+                    self.mic.drain()
+                    self._beep(880)
+                    self._capture_and_handle(prefix=[], from_wake=False)
                 return
+        if not s.ai_enabled:
+            self.emit(Event("info", "Это не команда. Сейчас режим «Только команды» — ИИ не отвечает. "
+                                    "Переключить: «включи ИИ» или кнопка вверху."))
+            self._beep(330)
+            return
         self._set_state("think", "Думаю…")
         answer, error = self.ai.ask(text, s.agent, s.ai_model.strip() or AUTO_MODEL, s.ai_timeout,
                                     allow_paid=s.ai_allow_paid)
@@ -1218,6 +1247,7 @@ class Assistant:
             self._speak(error)
             return
         self.emit(Event("ai", answer or ""))
+        self.last_answer = answer or ""
         self._speak(answer or "")
 
     def _speak(self, text: str) -> None:

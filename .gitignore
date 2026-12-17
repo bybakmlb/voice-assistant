@@ -11,3 +11,5 @@ __pycache__/
 # сборка установщика (выкладывается в Releases)
 *.exe
 build/
+apps_index.json
+apps_learned.json

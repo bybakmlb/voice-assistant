@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
 
@@ -142,6 +142,16 @@ def apply_theme(root: tk.Tk) -> None:
     st.map("TNotebook.Tab", background=[("selected", FIELD)], foreground=[("selected", TEXT)])
     st.configure("Horizontal.TScale", background=BG, troughcolor=FIELD)
     st.configure("Horizontal.TProgressbar", background=GREEN, troughcolor=FIELD, borderwidth=0, thickness=6)
+    # переключатель режима (две «сегментные» кнопки)
+    st.configure("Seg.TRadiobutton", background=FIELD, foreground=MUTED, padding=(12, 5), indicatorsize=0,
+                 borderwidth=0, font=FONT_SMALL)
+    st.layout("Seg.TRadiobutton", [("Radiobutton.padding", {"sticky": "nswe", "children": [
+        ("Radiobutton.label", {"sticky": "nswe"})]})])
+    st.map("Seg.TRadiobutton", background=[("selected", ACCENT), ("active", "#30353f")],
+           foreground=[("selected", "white"), ("active", TEXT)])
+    st.configure("Treeview", background=FIELD, fieldbackground=FIELD, foreground=TEXT, rowheight=24, borderwidth=0)
+    st.configure("Treeview.Heading", background=PANEL, foreground=MUTED, borderwidth=0)
+    st.map("Treeview", background=[("selected", ACCENT)], foreground=[("selected", "white")])
 
 
 class LevelBar(tk.Canvas):
@@ -195,6 +205,7 @@ class App:
         self.root.bind("<Escape>", lambda e: self.stop())
         self.root.bind("<space>", self._on_space)
         self.root.bind("<Control-n>", lambda e: self.new_dialog())
+        self.root.bind("<Control-m>", lambda e: self._toggle_mode())
         self.root.after(50, self._poll)
         self.hotkey = HotkeyListener(lambda: self.root.after(0, self.hotkey_pressed))
         self.apply_hotkey()
@@ -219,8 +230,18 @@ class App:
         ttk.Label(right, text="Микрофон", style="PanelMuted.TLabel").pack(anchor="e")
         self.level = LevelBar(right)
         self.level.pack(anchor="e", pady=(3, 0))
+        modebar = ttk.Frame(self.root, style="Panel.TFrame", padding=(16, 0, 16, 10))
+        modebar.pack(fill="x")
+        ttk.Label(modebar, text="Режим:", style="PanelMuted.TLabel").pack(side="left", padx=(0, 8))
+        seg = ttk.Frame(modebar, style="Panel.TFrame")
+        seg.pack(side="left")
+        self.mode = tk.StringVar(value="ai" if self.settings.ai_enabled else "cmd")
+        ttk.Radiobutton(seg, text="Только команды (ИИ молчит)", value="cmd", variable=self.mode, style="Seg.TRadiobutton",
+                        command=self._mode_clicked, takefocus=False).pack(side="left")
+        ttk.Radiobutton(seg, text="Команды + ответы ИИ", value="ai", variable=self.mode, style="Seg.TRadiobutton",
+                        command=self._mode_clicked, takefocus=False).pack(side="left", padx=(2, 0))
 
-        self.hint = ttk.Label(self.root, text="Пробел — говорить · Esc — стоп · Ctrl+N — новый диалог",
+        self.hint = ttk.Label(self.root, text="Пробел — говорить · Esc — стоп · Ctrl+N — новый диалог · Ctrl+M — режим",
                               style="Muted.TLabel", padding=(16, 0, 16, 8))
         self.hint.pack(side="bottom", fill="x")
 
@@ -315,6 +336,27 @@ class App:
             self.assistant.cancel()
             self.root.after(250, self.assistant.listen_now)
 
+    def _mode_clicked(self) -> None:
+        on = self.mode.get() == "ai"
+        if on != self.settings.ai_enabled:
+            self.assistant.set_ai_enabled(on)
+            self.add_info("Режим «Команды + ИИ»: команды и ответы на вопросы." if on else
+                          "Режим «Только команды»: выполняю команды, ИИ молчит.")
+
+    def _toggle_mode(self) -> None:
+        self.mode.set("cmd" if self.mode.get() == "ai" else "ai")
+        self._mode_clicked()
+
+    def _flash(self) -> None:
+        """Мигнуть кнопкой на панели задач, если окно не активно (напоминание)."""
+        try:
+            import ctypes
+
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            ctypes.windll.user32.FlashWindow(hwnd, True)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _update_substatus(self) -> None:
         sel = self.settings.ai_model.strip()
         if not sel or sel == core.AUTO_MODEL:
@@ -333,7 +375,7 @@ class App:
 
         self.hotkey.set(key, done)
         keytxt = f"{key} (в любом окне) или Пробел" if key in HOTKEYS else "Пробел"
-        self.hint.configure(text=f"{keytxt} — говорить · Esc — стоп · Ctrl+N — новый диалог")
+        self.hint.configure(text=f"{keytxt} — говорить · Esc — стоп · Ctrl+N — новый диалог · Ctrl+M — режим")
 
     def hotkey_pressed(self) -> None:
         """Одна клавиша: ждём → слушать; слушаем → закончить фразу; говорим → перебить и слушать."""
@@ -388,6 +430,8 @@ class App:
             self.talk_btn.state(["disabled"] if st in ("listen", "think", "loading") else ["!disabled"])
             self.stop_btn.state(["!disabled"] if busy else ["disabled"])
             self._update_substatus()
+        elif ev.kind == "mode":
+            self.mode.set("ai" if ev.extra.get("ai") else "cmd")
         elif ev.kind == "model":
             self.current_model = ev.text
             self._update_substatus()
@@ -396,7 +440,10 @@ class App:
         elif ev.kind == "user":
             self.add_message("Вы", ev.text, "who_user")
         elif ev.kind == "ai":
-            if ev.extra.get("local"):
+            if ev.extra.get("alert"):
+                self.add_message("⏰ Напоминание", ev.text, "who_pc")
+                self._flash()
+            elif ev.extra.get("local"):
                 self.add_message("Компьютер", ev.text, "who_pc")
             else:
                 self.add_message("Ассистент", ev.text, "who_ai")
@@ -528,6 +575,32 @@ class SettingsDialog:
                     lambda v: f"×{float(v):.1f}")
         f.columnconfigure(0, weight=1)
 
+        # ---- Программы ----
+        f = self._tab(nb, "Программы")
+        ttk.Label(f, text="Программы ищутся в меню Пуск, реестре и на всех дисках — даже если их перенесли.",
+                  style="Muted.TLabel", wraplength=500).grid(row=0, column=0, columnspan=3, sticky="w")
+        self.index_info = ttk.Label(f, text="", style="Muted.TLabel")
+        self.index_info.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Button(f, text="Пересканировать диски", command=self.rescan).grid(row=1, column=2, sticky="e")
+        ttk.Label(f, text="Запомненные программы (голосовое имя → файл)").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(14, 4))
+        self.learned = ttk.Treeview(f, columns=("name", "path"), show="headings", height=9)
+        self.learned.heading("name", text="Говорить")
+        self.learned.heading("path", text="Файл")
+        self.learned.column("name", width=130, stretch=False)
+        self.learned.column("path", width=360)
+        self.learned.grid(row=3, column=0, columnspan=3, sticky="nsew")
+        row = ttk.Frame(f)
+        row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Button(row, text="Добавить программу…", command=self.add_program).pack(side="left")
+        ttk.Button(row, text="Удалить", command=self.remove_program).pack(side="left", padx=(8, 0))
+        ttk.Label(f, text="Если программа открывается не та — добавьте её вручную: выберите .exe и скажите, "
+                          "как её называть.", style="Muted.TLabel", wraplength=500).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(3, weight=1)
+        self._refresh_programs()
+
         # ---- ИИ и команды ----
         f = self._tab(nb, "ИИ и команды")
         ttk.Label(f, text="Модель ИИ").grid(row=0, column=0, sticky="w")
@@ -638,6 +711,61 @@ class SettingsDialog:
 
         threading.Thread(target=work, daemon=True).start()
 
+    # ---- программы ----
+    def _finder(self):
+        cmds = self.app.assistant.commands
+        return cmds.finder if cmds is not None else None
+
+    def _refresh_programs(self) -> None:
+        fd = self._finder()
+        if fd is None:
+            self.index_info.configure(text="Индекс ещё загружается…")
+            return
+        if fd.scanning:
+            self.index_info.configure(text="Сканирую диски…")
+            self.win.after(1500, lambda: self.win.winfo_exists() and self._refresh_programs())
+        elif fd.entries:
+            when = time.strftime("%d.%m %H:%M", time.localtime(fd.scanned_at))
+            self.index_info.configure(text=f"В индексе {len(fd.entries)} программ · обновлён {when}")
+        else:
+            self.index_info.configure(text="Индекс пуст — нажмите «Пересканировать диски».")
+        self.learned.delete(*self.learned.get_children())
+        for name, path in sorted(fd.learned.items()):
+            self.learned.insert("", "end", values=(name, path))
+
+    def rescan(self) -> None:
+        fd = self._finder()
+        if fd is not None:
+            fd.ensure_index(force=True)
+            self._refresh_programs()
+
+    def add_program(self) -> None:
+        fd = self._finder()
+        if fd is None:
+            return
+        path = filedialog.askopenfilename(parent=self.win, title="Выберите программу",
+                                          filetypes=[("Программы и ярлыки", "*.exe *.lnk *.url *.bat"),
+                                                     ("Все файлы", "*.*")])
+        if not path:
+            return
+        path = os.path.normpath(path)
+        default = os.path.splitext(os.path.basename(path))[0].lower()
+        name = simpledialog.askstring("Имя программы", "Как вы будете её называть голосом?\n"
+                                      "Например: дискорд, моя игра, проект",
+                                      initialvalue=default, parent=self.win)
+        if name and name.strip():
+            fd.remember(name.strip(), path)
+            self._refresh_programs()
+
+    def remove_program(self) -> None:
+        fd = self._finder()
+        for item in self.learned.selection():
+            name = self.learned.item(item, "values")[0]
+            fd.learned.pop(name, None)
+        if fd is not None:
+            fd._save_learned()
+            self._refresh_programs()
+
     def load_models(self, quiet: bool = False) -> None:
         ai = self.app.assistant.ai
 
@@ -719,7 +847,29 @@ class SettingsDialog:
         self.win.destroy()
 
 
+_MUTEX = None
+
+
+def already_running() -> bool:
+    """Второй запуск: показать уже открытое окно и выйти (иначе два микрофона и две клавиши)."""
+    global _MUTEX
+    import ctypes
+
+    kernel32, user32 = ctypes.windll.kernel32, ctypes.windll.user32
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    _MUTEX = kernel32.CreateMutexW(None, False, "Local\\VoiceAssistantOpenCode")
+    if kernel32.GetLastError() != 183:  # ERROR_ALREADY_EXISTS
+        return False
+    hwnd = user32.FindWindowW(None, "Голосовой ассистент")
+    if hwnd:
+        user32.ShowWindow(hwnd, 9)
+        user32.SetForegroundWindow(hwnd)
+    return True
+
+
 def main() -> None:
+    if "--allow-second" not in sys.argv and already_running():
+        return
     try:
         App().run()
     except Exception as exc:  # noqa: BLE001
