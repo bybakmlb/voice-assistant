@@ -30,6 +30,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from app_finder import AppFinder, normalize
+from fuzzy_names import canon_name, fix_verb
 
 log = logging.getLogger("voice.commands")
 
@@ -124,6 +125,11 @@ ALIASES = {
     "визуал студио": "visual studio", "юнити": "unity hub", "блендер": "blender",
     "зум": "zoom", "скайп": "skype", "аутлук": "outlook", "эпик": "epic games",
     "вк": "vk", "кап кат": "capcut", "капкат": "capcut", "виндовс медиа": "media player",
+    "вайбер": "viber", "батлнет": "battle.net", "майнкрафт": "minecraft", "роблокс": "roblox",
+    "дота": "dota 2", "фортнайт": "fortnite", "пубг": "pubg", "апекс": "apex legends",
+    "геншин": "genshin impact", "гта": "grand theft auto", "нотпад плюс плюс": "notepad++",
+    "винрар": "winrar", "торрент": "torrent", "фигма": "figma", "notion": "notion",
+    "обсидиан": "obsidian", "твич": "https://www.twitch.tv", "нетфликс": "https://www.netflix.com",
 }
 
 TRANSLIT = str.maketrans({
@@ -502,12 +508,17 @@ class Commands:
         return None, broken
 
     # ---------------- главный разбор ----------------
-    def handle(self, text: str, assistant=None) -> str | None:
+    def handle(self, text: str, assistant=None, trigger: bool = False) -> str | None:
+        """trigger=True — фраза услышана по слову-триггеру («открой …» без «Привет, ассистент»):
+        только открыть/закрыть/игры, при неудаче — молчать (это могла быть обычная речь)."""
         t = norm(text)
-        t = re.sub(r"^(пожалуйста|ассистент|слушай|эй|окей|ну|а)\s+", "", t)
+        t = re.sub(r"^(пожалуйста|ассистент|слушай|эй|окей|ну|а|так|давай)\s+", "", t)
         t = re.sub(r"\s+(пожалуйста|плиз)$", "", t)
+        t = fix_verb(t)
         if not t:
             return None
+        if trigger:
+            return self._handle_trigger(t)
 
         if self.pending:
             r = self._resolve_pending(t)
@@ -642,6 +653,26 @@ class Commands:
         if m and not re.match(r"(как|что|почему|зачем|где|когда|сколько)\b", t):
             return self._open_named(t)
         return None
+
+    def _handle_trigger(self, t: str) -> str | None:
+        m = re.match(rf"^({OPEN_VERBS})( мне)? (программу |приложение |сайт |игру |папку )?(.+)$", t)
+        close = re.match(r"^(закрой|закрыть|заверши)( программу| приложение| игру)? (.+)$", t)
+        if not m and not close:
+            return None
+        name = (m.group(4) if m else close.group(3)).strip()
+        canon = canon_name(name)
+        known = (canon or name in APPS or self._find_game(name) or self._find_known(name)
+                 or self.finder.learned_path(name))
+        if close:
+            # закрывать по триггеру — только то, что точно узнали (не убить что-то из-за обрывка речи)
+            return self._close_named(canon or name) if known else None
+        if not known and (len(name) < 3 or len(name.split()) > 3):
+            return None
+        verb = m.group(1)
+        if verb in ("включи", "вруби") and not canon and not self._find_game(name) and not self._find_known(name):
+            return None   # «включи музыку / свет / звук» — не про программы
+        r = self._open_named(name, quiet=True)
+        return r or None
 
     # ---------------- уточнения ----------------
     def _resolve_pending(self, t: str) -> str | None:
@@ -1104,6 +1135,7 @@ class Commands:
     def _open_in_edge(self, site: str) -> str:
         url = ""
         if site:
+            site = canon_name(site) or site
             target = APPS.get(site, (None, None))[0]
             if target and target.startswith("http"):
                 url = target
@@ -1119,8 +1151,16 @@ class Commands:
         return f"Открываю {site + ' ' if site else ''}в Edge.".replace("  ", " ")
 
     # ---------------- открыть по имени ----------------
-    def _open_named(self, name: str) -> str:
-        name = name.strip()
+    def _open_named(self, name: str, quiet: bool = False) -> str:
+        """quiet — не говорить «не нашёл» (фраза по слову-триггеру могла быть обычной речью)."""
+        name = name.strip(" .,!?")
+        r = self._open_named_inner(name)
+        if quiet and r.startswith(("Не нашёл", "Ярлык «")) and "Открываю" not in r:
+            log.info("триггер: %s", r)
+            return ""
+        return r
+
+    def _open_named_inner(self, name: str) -> str:
         # «ютуб в эдже», «эдж», «гугл через edge»
         if re.search(EDGE_WORD, name):
             site = re.sub(EDGE_WORD, " ", name)
@@ -1141,6 +1181,23 @@ class Commands:
                 return f"Открываю {Path(learned).stem}."
             except OSError:
                 self.finder.forget(name)
+
+        # искажённое распознаванием имя → каноническое («спотифаи», «Spotify», «ватсапе» → …)
+        canon = canon_name(name)
+        if canon and canon != name:
+            log.info("имя «%s» понял как «%s»", name, canon)
+            if re.search(EDGE_WORD, canon):
+                return self._open_in_edge("")
+            if self._find_game(canon):
+                return self._launch_game(self._find_game(canon))
+            if canon in APPS:
+                self._open(APPS[canon][0])
+                return f"Открываю {canon}."
+            name = canon
+            alias_url = ALIASES.get(canon, "")
+            if alias_url.startswith("http"):
+                webbrowser.open(alias_url)
+                return f"Открываю {canon}."
 
         # 2) популярные приложения (Spotify, Telegram, WhatsApp, Discord)
         known = self._find_known(name)
@@ -1190,6 +1247,10 @@ class Commands:
         return f"Не нашёл программу «{name}». Её можно добавить в настройках, вкладка «Программы»."
 
     def _close_named(self, name: str) -> str | None:
+        name = name.strip(" .,!?")
+        canon = canon_name(name)
+        if canon and not (name in APPS or self._find_game(name) or self._find_known(name)):
+            name = canon
         game = self._find_game(name)
         if game:
             for exe in GAMES[game]["exe"]:

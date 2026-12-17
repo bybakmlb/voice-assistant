@@ -74,6 +74,7 @@ class Settings:
     input_device: str = DEFAULT_DEVICE
     output_device: str = DEFAULT_DEVICE
     wake_enabled: bool = True
+    trigger_words: bool = True    # «открой/запусти/закрой …» без фразы вызова (только команды)
     wake_phrases: str = "привет ассистент, эй ассистент, окей ассистент, слушай ассистент, ассистент"
     whisper_model: str = "small"
     language: str = "ru"
@@ -421,7 +422,9 @@ _HALLUCINATIONS = (
 
 
 # Подсказка Whisper: названия, которые без неё распознаются криво («его ларант»)
-HOTWORDS = "Ассистент, Валорант, Лига Легенд, КС, Counter-Strike, Эдж, Edge, ютуб, Телеграм, Дискорд, Стим"
+HOTWORDS = ("Ассистент, открой, запусти, закрой, Spotify, Спотифай, Discord, Дискорд, Telegram, Телеграм, "
+            "WhatsApp, Ватсап, Steam, Стим, YouTube, ютуб, Chrome, Хром, Edge, Эдж, OBS, Валорант, "
+            "Лига Легенд, КС, Counter-Strike, Minecraft, Майнкрафт")
 
 
 class Recognizer:
@@ -547,13 +550,24 @@ class WakeDetector:
         self.phrases = [norm_words(p) for p in phrases if norm_words(p)]
         self.rec = KaldiRecognizer(self.model, SAMPLE_RATE)
 
-    def feed(self, block: np.ndarray) -> bool:
+    def feed(self, block: np.ndarray, triggers: bool = False) -> str:
+        """→ "wake" (фраза вызова), "trigger" (фраза начинается с «открой/запусти/закрой…») или ""."""
         pcm = (np.clip(block, -1, 1) * 32767).astype(np.int16).tobytes()
         if self.rec.AcceptWaveform(pcm):
             text = json.loads(self.rec.Result()).get("text", "")
         else:
             text = json.loads(self.rec.PartialResult()).get("partial", "")
-        return bool(text) and contains_phrase(norm_words(text), self.phrases)
+        if not text:
+            return ""
+        words = norm_words(text)
+        if self.phrases and contains_phrase(words, self.phrases):
+            return "wake"
+        if triggers and words:
+            from fuzzy_names import looks_like_command  # noqa: PLC0415
+
+            if looks_like_command(" ".join(words[:3])):
+                return "trigger"
+        return ""
 
 
 # ==========================================================================
@@ -1065,7 +1079,7 @@ class Assistant:
             log.exception("whisper")
             self.emit(Event("error", f"Не удалось загрузить Whisper «{s.whisper_model}»: {exc}"))
             return False
-        if s.wake_enabled and self.wake is None:
+        if (s.wake_enabled or s.trigger_words) and self.wake is None:
             try:
                 self.wake = WakeDetector(self._status)
             except Exception as exc:  # noqa: BLE001
@@ -1153,11 +1167,22 @@ class Assistant:
             except queue.Empty:
                 continue
             preroll.append(block)
-            if self.settings.wake_enabled and self.wake and self.wake.feed(block):
+            if not self.wake or not (self.settings.wake_enabled or self.settings.trigger_words):
+                continue
+            hit = self.wake.feed(block, triggers=self.settings.trigger_words)
+            if hit == "wake" and not self.settings.wake_enabled:
+                hit = ""
+            if hit == "wake":
                 log.info("фраза вызова услышана")
                 self._cancel.clear()
                 self._beep(880)
                 self._capture_and_handle(prefix=list(preroll), from_wake=True)
+                self._after_turn()
+                preroll.clear()
+            elif hit == "trigger":
+                log.info("слово-триггер услышано")
+                self._cancel.clear()
+                self._capture_and_handle(prefix=list(preroll), from_wake=True, trigger=True)
                 self._after_turn()
                 preroll.clear()
 
@@ -1208,13 +1233,23 @@ class Assistant:
         self._beep(620)
         return np.concatenate(chunks) if chunks else np.zeros(0, np.float32)
 
-    def _capture_and_handle(self, prefix: list[np.ndarray], from_wake: bool) -> None:
+    def _capture_and_handle(self, prefix: list[np.ndarray], from_wake: bool, trigger: bool = False) -> None:
         audio = self._record(prefix, from_wake)
         if audio is None or audio.size < SAMPLE_RATE * 0.35:
             return
         self._set_state("think", "Распознаю речь…")
         lang = None if self.settings.language == "auto" else self.settings.language
         text = self.recognizer.transcribe(audio, lang)
+        if trigger:
+            from fuzzy_names import looks_like_command  # noqa: PLC0415
+
+            text = strip_wake(text, self.settings.phrases()) or text
+            words = " ".join(norm_words(text))
+            if not text or not looks_like_command(words):
+                log.info("триггер: не команда, пропускаю: %s", text)
+                return
+            self._handle_text(text, typed=False, trigger=True)
+            return
         if from_wake:
             rest = strip_wake(text, self.settings.phrases())
             if not rest:
@@ -1233,10 +1268,28 @@ class Assistant:
             return
         self._handle_text(text, typed=False)
 
-    def _handle_text(self, text: str, typed: bool) -> None:
-        log.info("%s: %s", "написано" if typed else "распознано", text)
-        self.emit(Event("user", text, {"typed": typed}))
+    def _handle_text(self, text: str, typed: bool, trigger: bool = False) -> None:
+        log.info("%s: %s", "написано" if typed else ("триггер" if trigger else "распознано"), text)
         s = self.settings
+        if trigger:
+            # без фразы вызова: только команда; не узнали — молчим (это могла быть обычная речь)
+            if not s.pc_commands or self.commands is None:
+                return
+            try:
+                result = self.commands.handle(text, self, trigger=True)
+            except Exception:  # noqa: BLE001
+                log.exception("команда по триггеру")
+                return
+            log.info("триггер → %s", result)
+            if result is None:
+                return
+            self.emit(Event("user", text, {"typed": False}))
+            if result:
+                self.emit(Event("ai", result, {"local": True}))
+                self.last_answer = result
+                self._speak(result)
+            return
+        self.emit(Event("user", text, {"typed": typed}))
         if s.pc_commands and self.commands is not None:
             self._set_state("think", "Выполняю…")
             try:

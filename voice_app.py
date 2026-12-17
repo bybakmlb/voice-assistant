@@ -559,8 +559,13 @@ class SettingsDialog:
         # ---- Распознавание ----
         f = self._tab(nb, "Распознавание")
         self.wake = tk.BooleanVar(value=s.wake_enabled)
-        ttk.Checkbutton(f, text="Ждать фразу вызова (без неё — только кнопка или пробел)",
-                        variable=self.wake).grid(row=0, column=0, sticky="w")
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(top, text="Ждать фразу вызова (без неё — только кнопка или пробел)",
+                        variable=self.wake).pack(anchor="w")
+        self.triggers = tk.BooleanVar(value=s.trigger_words)
+        ttk.Checkbutton(top, text="Слова-триггеры: «открой / запусти / закрой …» + программа — без фразы вызова",
+                        variable=self.triggers).pack(anchor="w", pady=(4, 0))
         ttk.Label(f, text="Фразы вызова через запятую").grid(row=1, column=0, sticky="w", pady=(10, 0))
         self.phrases = tk.StringVar(value=s.wake_phrases)
         ttk.Entry(f, textvariable=self.phrases).grid(row=2, column=0, sticky="we", pady=(4, 0))
@@ -828,7 +833,7 @@ class SettingsDialog:
 
     def save(self) -> None:
         s = self.app.settings
-        old = (s.input_device, s.whisper_model, s.wake_enabled, s.wake_phrases, s.sensitivity)
+        old = (s.input_device, s.whisper_model, s.wake_enabled, s.wake_phrases, s.sensitivity, s.trigger_words)
         s.input_device = self.in_dev.get() or core.DEFAULT_DEVICE
         s.output_device = self.out_dev.get() or core.DEFAULT_DEVICE
         s.tts_enabled = self.tts.get()
@@ -837,6 +842,7 @@ class SettingsDialog:
         s.tts_rate = int(round(self.rate.get()))
         s.tts_volume = int(round(self.volume.get()))
         s.wake_enabled = self.wake.get()
+        s.trigger_words = self.triggers.get()
         s.wake_phrases = self.phrases.get().strip() or core.Settings().wake_phrases
         s.whisper_model = {d: k for k, d in WHISPER_MODELS}.get(self.whisper.get(), s.whisper_model)
         s.language = {d: k for k, d in LANGS}.get(self.lang.get(), s.language)
@@ -856,7 +862,7 @@ class SettingsDialog:
         self.app.sync_watcher()
         if self.app.assistant.commands is not None:
             self.app.assistant.commands.reload()
-        new = (s.input_device, s.whisper_model, s.wake_enabled, s.wake_phrases, s.sensitivity)
+        new = (s.input_device, s.whisper_model, s.wake_enabled, s.wake_phrases, s.sensitivity, s.trigger_words)
         if new != old:
             self.app.assistant.cancel()
             self.app.assistant.apply_settings()
